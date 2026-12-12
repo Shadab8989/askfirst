@@ -9,6 +9,7 @@ You say "build me an app that...". Without help, Claude starts writing code stra
 3. **It builds with safe defaults.** Simple setup, ready-made login and payments instead of hand-built ones, input checks, usage limits on anything public or paid, and no extra code that nobody asked for.
 4. **A guard stops secrets from leaking.** This is real code, not a polite request (details below).
 5. **It ends with an honest report**: what works, how it was tested, and what was **not** checked.
+6. **Optional: plain-English answers.** A "Plain English" style makes every reply short, direct and jargon-free.
 
 ## Install
 
@@ -20,6 +21,8 @@ In Claude Code:
 ```
 
 Restart Claude Code. Then start any new project ("build me a booking site for my salon"), or type `/askfirst`.
+
+**Plain English answers (optional):** run `/output-style askfirst:plain`. Claude then answers first, keeps it short, uses everyday words and explains any tech word in brackets. In the desktop app, set `"outputStyle": "askfirst:plain"` in `.claude/settings.local.json`. Switch back any time with `/output-style default`.
 
 Needs **Python 3.9+** on your computer (`python3 --version` or `python --version`). If Python is missing, the questions and plan still work, but the guard cannot run.
 
@@ -45,7 +48,7 @@ Why this matters: AI-assisted commits leak secrets at about twice the rate of hu
 - The guard uses patterns. It catches common key formats, not every possible secret. It is a seatbelt, not a full security review.
 - If the guard itself crashes, it lets the action through and prints a warning, so a bug never locks you out of your project.
 - The hook command uses `||` to try `python3`, then `python`. Windows users need Git Bash (it comes with Git for Windows), which is what Claude Code normally uses for hooks.
-- The questions and plan are instructions to Claude. Claude follows them well, but they are not enforced the way the guard is.
+- The questions, plan and Plain English style are instructions to Claude. Claude follows them well, but they are not enforced the way the guard is.
 
 ## How it is built
 
@@ -53,6 +56,7 @@ Why this matters: AI-assisted commits leak secrets at about twice the rate of hu
 .claude-plugin/plugin.json        plugin manifest
 .claude-plugin/marketplace.json   lets you install straight from this repo
 skills/askfirst/SKILL.md          the questions, plan, build rules, final report
+output-styles/plain.md            optional short, simple-words answer style
 hooks/hooks.json                  registers the guard for Read, Write, Edit, MultiEdit, NotebookEdit, Bash
 hooks/guard.py                    the guard: Python standard library only, no installs
 tests/test_guard.py               pytest: secrets, safe code, .env reads, real git commits
