@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""askfirst guard: a Claude Code PreToolUse hook that stops secrets from leaking.
+
+It blocks three things:
+  1. Writing a real-looking secret (API key, token, password, private key) into a file.
+  2. Reading a .env file, which would send your secrets to the model.
+  3. A git commit that includes a .env file or a secret in the staged changes.
+
+Standard library only. Reads the hook payload as JSON on stdin and prints a
+JSON decision on stdout. Exit code is always 0, so a crash never bricks the
+session (it fails open and says so on stderr).
+
+False positive? Put `askfirst:allow` on the same line and it is skipped.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+
+ALLOW_MARK = "askfirst:allow"
+
+# Well-known key formats. Order matters: the first match names the secret.
+PROVIDER_PATTERNS = [
+    ("Anthropic API key", r"\bsk-ant-[A-Za-z0-9_\-]{20,}"),
+    ("OpenAI API key", r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_\-]{20,}"),
+    ("Stripe key", r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"),
+    ("AWS access key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    ("GitHub token", r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})"),
+    ("Slack token", r"\bxox[abposr]-[A-Za-z0-9\-]{10,}"),
+    ("Google API key", r"\bAIza[0-9A-Za-z_\-]{35}"),
+    ("private key", r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----"),
+]
+# user:password@host inside any URL (database URLs, broker URLs, ...).
+URL_PASSWORD = re.compile(r"\b[a-z][a-z0-9+.\-]*://[^\s:/@'\"]+:([^\s@/'\"]{3,})@", re.I)
+# api_key = "...", "password": "...", SECRET_TOKEN='...'
+GENERIC = re.compile(
+    r"""(?ix)
+    \b[\w.\-]*(?:api[_\-]?key|secret|token|passw(?:or)?d|pwd|access[_\-]?key|auth[_\-]?key|private[_\-]?key)[\w\-]*
+    ["']?\s*[:=]\s*["']([^"'\s]{8,})["']
+    """
+)
+PLACEHOLDER_WORDS = (
+    "your", "example", "placeholder", "changeme", "change_me", "dummy", "fake", "sample",
+    "redacted", "xxxx", "****", "<", "${", "{{", "process.env", "os.environ", "getenv", "env(",
+)
+ENV_SAFE_SUFFIXES = (".example", ".sample", ".template", ".dist", ".defaults")
+SECRET_FILE_NAMES = {"id_rsa", "id_ed25519", "id_ecdsa", "credentials.json", "service-account.json"}
+READ_COMMANDS = r"(?:cat|type|more|less|head|tail|bat|nl|strings|get-content|gc|od|xxd)"
+
+
+def is_placeholder(value):
+    v = value.lower()
+    if any(w in v for w in PLACEHOLDER_WORDS):
+        return True
+    return len(set(v)) <= 2  # "aaaaaaaa", "00000000"
+
+
+def is_test_path(path):
+    p = path.replace("\\", "/").lower()
+    name = p.rsplit("/", 1)[-1]
+    return (
+        "/test/" in p or "/tests/" in p or "/fixtures/" in p or "/__tests__/" in p
+        or name.startswith("test_") or ".test." in name or ".spec." in name or name.endswith("_test.py")
+    )
+
+
+def is_env_file(path):
+    name = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if name.endswith(ENV_SAFE_SUFFIXES):
+        return False
+    return name == ".env" or name.startswith(".env.") or name.endswith(".env")
+
+
+def is_secret_file(path):
+    name = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return is_env_file(path) or name in SECRET_FILE_NAMES or name.endswith((".pem", ".p12", ".pfx"))
+
+
+def redact(value):
+    return value[:6] + "..." if len(value) > 6 else "***"
+
+
+def find_secret(text, path=""):
+    """Return (kind, redacted_value) for the first real-looking secret, or None."""
+    for line in text.splitlines():
+        if ALLOW_MARK in line:
+            continue
+        for kind, pattern in PROVIDER_PATTERNS:
+            m = re.search(pattern, line)
+            if m and not is_placeholder(m.group(0)):
+                return kind, redact(m.group(0))
+        m = URL_PASSWORD.search(line)
+        if m and not is_placeholder(m.group(1)) and m.group(1).lower() not in ("password", "pass", "pwd"):
+            return "password inside a URL", redact(m.group(0))
+        if not is_test_path(path):
+            m = GENERIC.search(line)
+            # ponytail: "letters + digits" heuristic; misses all-letter passwords, avoids flagging names like "bert-base"
+            if m and not is_placeholder(m.group(1)) and re.search(r"\d", m.group(1)) and re.search(r"[A-Za-z]", m.group(1)):
+                return "hardcoded secret", redact(m.group(1))
+    return None
+
+
+def deny(reason):
+    """Block the tool call. `reason` goes to Claude; the systemMessage to the person."""
+    return {
+        "systemMessage": "askfirst blocked this: " + reason.split(". ")[0] + ".",
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        },
+    }
+
+
+SECRET_ADVICE = (
+    "Put the real value in a .env file (listed in .gitignore), read it in code with an "
+    "environment variable (os.environ / process.env), and add the variable NAME with an empty "
+    "value to .env.example. If this is a false positive, add the comment askfirst:allow on that line."
+)
+
+
+def git(args, cwd):
+    out = subprocess.run(["git"] + args, cwd=cwd or None, capture_output=True, text=True,
+                         encoding="utf-8", errors="replace", timeout=10)
+    return out.stdout if out.returncode == 0 else ""
+
+
+def check_commit(cwd):
+    staged = git(["diff", "--cached", "--name-only"], cwd).splitlines()
+    bad = [f for f in staged if is_secret_file(f)]
+    if bad:
+        return deny(
+            "This commit includes a secrets file: " + ", ".join(bad) + ". "
+            "Unstage it (git restore --staged <file>), add it to .gitignore, and commit again."
+        )
+    diff = git(["diff", "--cached", "-U0", "--no-color"], cwd)
+    current = ""
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            current = line[6:] if line.startswith("+++ b/") else ""
+        elif line.startswith("+") and not line.startswith("+++"):
+            hit = find_secret(line[1:], current)
+            if hit:
+                return deny(
+                    "The staged changes in %s contain a secret (%s: %s). Do not commit it. %s"
+                    % (current or "a file", hit[0], hit[1], SECRET_ADVICE)
+                )
+    return None
+
+
+def check(payload):
+    tool = payload.get("tool_name", "")
+    inp = payload.get("tool_input") or {}
+    path = inp.get("file_path") or inp.get("notebook_path") or ""
+
+    if tool == "Read" and is_env_file(path):
+        return deny(
+            "Reading %s would send the secrets inside it to the model. Do not read .env files. "
+            "Ask the person which variable names exist, or read .env.example instead." % path
+        )
+
+    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+        parts = [inp.get("content", ""), inp.get("new_string", ""), inp.get("new_source", "")]
+        parts += [e.get("new_string", "") for e in inp.get("edits") or []]
+        if is_env_file(path):
+            return None  # .env is the right home for secrets
+        hit = find_secret("\n".join(p for p in parts if p), path)
+        if hit:
+            return deny("This change puts a secret into %s (%s: %s). %s" % (path or "a file", hit[0], hit[1], SECRET_ADVICE))
+
+    if tool == "Bash":
+        cmd = inp.get("command", "")
+        if re.search(r"\b" + READ_COMMANDS + r"\b[^|;&\n]*\.env\b(?!\.(?:example|sample|template))", cmd, re.I):
+            return deny("This command prints a .env file, which sends its secrets to the model. "
+                        "Check that a variable exists without printing its value, or ask the person.")
+        if re.search(r"\bgit\s+add\b[^|;&\n]*(?:^|\s)\S*\.env(?:\.\w+)?(?:\s|$)", cmd) and \
+                not re.search(r"\.env\.(?:example|sample|template)", cmd):
+            return deny("Do not add .env files to git. Add .env to .gitignore and commit .env.example instead.")
+        hit = find_secret(cmd)
+        if hit:
+            return deny("This command contains a secret (%s: %s). %s" % (hit[0], hit[1], SECRET_ADVICE))
+        if re.search(r"\bgit\b[^|;&\n]*\bcommit\b", cmd):
+            return check_commit(payload.get("cwd"))
+    return None
+
+
+def main():
+    try:
+        raw = sys.stdin.read()
+        if not raw.strip():
+            return
+        result = check(json.loads(raw))
+        if result:
+            print(json.dumps(result))
+    except Exception as exc:  # fail open: never block all work because the guard broke
+        print("askfirst guard error (allowed the action): %s" % exc, file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

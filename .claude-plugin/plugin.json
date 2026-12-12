@@ -1,0 +1,9 @@
+{
+  "name": "askfirst",
+  "version": "0.1.0",
+  "description": "Claude asks the right questions before it builds, writes a one-page plan, and a guard hook stops API keys and passwords from leaking. Made for people who build with Claude Code but are not developers.",
+  "author": { "name": "Shadab Ahmed Khan", "url": "https://github.com/Shadab8989" },
+  "repository": "https://github.com/Shadab8989/askfirst",
+  "license": "MIT",
+  "keywords": ["vibe-coding", "beginners", "security", "secrets", "planning", "system-design"]
+}

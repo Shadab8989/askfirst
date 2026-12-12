@@ -1,0 +1,14 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "askfirst",
+  "description": "Ask first, then build safe. A Claude Code plugin for non-developers.",
+  "owner": { "name": "Shadab Ahmed Khan", "url": "https://github.com/Shadab8989" },
+  "plugins": [
+    {
+      "name": "askfirst",
+      "description": "Plain-English questions before building, a one-page plan, a secret-leak guard, and an honest final report.",
+      "source": "./",
+      "category": "productivity"
+    }
+  ]
+}
