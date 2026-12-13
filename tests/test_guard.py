@@ -109,6 +109,7 @@ def test_read_env_files(path, blocked):
 @pytest.mark.parametrize("cmd,blocked", [
     ("cat .env", True), ("type .env.local", True), ("Get-Content backend/.env", True),
     ("cat .env.example", False), ("ls -la", False), ("npm run dev", False),
+    ("grep OPENAI .env", True), ("rg KEY backend/.env.local", True), ("grep -r TODO src", False),
 ])
 def test_bash_printing_env(cmd, blocked):
     assert denied(run({"tool_name": "Bash", "tool_input": {"command": cmd}})) is blocked
@@ -122,6 +123,17 @@ def test_bash_with_inline_key_blocked():
 def test_git_add_env_blocked_but_example_allowed():
     assert denied(run({"tool_name": "Bash", "tool_input": {"command": "git add .env"}}))
     assert run({"tool_name": "Bash", "tool_input": {"command": "git add .env.example README.md"}}) is None
+    assert denied(run({"tool_name": "Bash", "tool_input": {"command": "git add .env .env.example"}}))
+    assert denied(run({"tool_name": "Bash", "tool_input": {"command": "git add keys/id_rsa"}}))
+
+
+@pytest.mark.parametrize("tool,inp,blocked", [
+    ("Grep", {"pattern": "KEY", "path": ".env"}, True),
+    ("Grep", {"pattern": "KEY", "path": "src"}, False),
+    ("Read", {"file_path": "certs/server.pem"}, True),
+])
+def test_other_secret_reads(tool, inp, blocked):
+    assert denied(run({"tool_name": tool, "tool_input": inp})) is blocked
 
 
 # --- git commit scanning (real temporary repo) -----------------------------
@@ -160,11 +172,47 @@ def test_clean_commit_allowed(repo):
     assert commit(repo) is None
 
 
+def add_and_commit(repo, cmd="git add . && git commit -m wip"):
+    return run({"tool_name": "Bash", "cwd": str(repo), "tool_input": {"command": cmd}})
+
+
+def test_add_all_and_commit_with_untracked_env_blocked(repo):
+    (repo / ".env").write_text("X=1\n")
+    assert denied(add_and_commit(repo))
+
+
+def test_add_all_and_commit_with_key_in_new_file_blocked(repo):
+    (repo / "app.py").write_text("KEY = '%s'\n" % STRIPE)
+    assert denied(add_and_commit(repo))
+
+
+def test_commit_all_with_key_in_tracked_file_blocked(repo):
+    (repo / "app.py").write_text("x = 1\n")
+    git(repo, "add", "app.py")
+    git(repo, "commit", "-qm", "init")
+    (repo / "app.py").write_text("KEY = '%s'\n" % STRIPE)
+    assert denied(add_and_commit(repo, 'git commit -am "wip"'))
+
+
+def test_add_all_and_commit_allowed_when_env_is_ignored(repo):
+    (repo / ".gitignore").write_text(".env\n")
+    (repo / ".env").write_text("X=%s\n" % STRIPE)
+    (repo / "app.py").write_text("KEY = os.environ['X']\n")
+    assert add_and_commit(repo) is None
+
+
 # --- robustness ------------------------------------------------------------
 
 def test_bad_input_fails_open():
     out = subprocess.run([sys.executable, str(GUARD)], input="not json", capture_output=True, text=True)
     assert out.returncode == 0 and out.stdout == "" and "allowed" in out.stderr
+
+
+def test_non_ascii_input_still_checked():
+    out = subprocess.run([sys.executable, str(GUARD)], capture_output=True, timeout=30,
+                         input=json.dumps(write("app.py", "# café ✓ Á\nKEY = '%s'\n" % OPENAI),
+                                          ensure_ascii=False).encode("utf-8"))
+    assert denied(json.loads(out.stdout))
 
 
 def test_empty_input_is_quiet():

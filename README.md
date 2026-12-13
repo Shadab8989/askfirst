@@ -20,7 +20,7 @@ In Claude Code:
 /plugin install askfirst@askfirst
 ```
 
-Restart Claude Code. Then start any new project ("build me a booking site for my salon"), or type `/askfirst`.
+Restart Claude Code. Then start any new project ("build me a booking site for my salon"), or type `/askfirst:askfirst`.
 
 **Plain English answers (optional):** run `/output-style askfirst:plain`. Claude then answers first, keeps it short, uses everyday words and explains any tech word in brackets. In the desktop app, set `"outputStyle": "askfirst:plain"` in `.claude/settings.local.json`. Switch back any time with `/output-style default`.
 
@@ -33,9 +33,9 @@ A `PreToolUse` hook (`hooks/guard.py`) checks every file write, file read and sh
 | Claude tries to... | What happens |
 |---|---|
 | Write an API key, token, private key, or password into code | Blocked. Claude is told to use `.env` and an environment variable instead. |
-| Read your `.env` file or print it with `cat` | Blocked, because that would send your secrets to the model. |
-| `git add .env` | Blocked. |
-| `git commit` with a `.env` file or a key in the staged changes | Blocked, with the file name. |
+| Read your `.env` file (or a private key), or print it with `cat`, `grep` and similar | Blocked, because that would send your secrets to the model. |
+| `git add .env` (alone or with other files) | Blocked. |
+| `git commit` with a `.env` file or a key in it, including `git add . && git commit` and `git commit -a` | Blocked, with the file name. |
 
 It knows OpenAI, Anthropic, Stripe, AWS, GitHub, Slack and Google key formats, private keys, passwords inside database URLs, and generic `password = "..."` lines. Placeholders like `your-api-key-here` and code like `os.environ["KEY"]` pass. Messages never repeat the full secret.
 
@@ -57,7 +57,7 @@ Why this matters: AI-assisted commits leak secrets at about twice the rate of hu
 .claude-plugin/marketplace.json   lets you install straight from this repo
 skills/askfirst/SKILL.md          the questions, plan, build rules, final report
 output-styles/plain.md            optional short, simple-words answer style
-hooks/hooks.json                  registers the guard for Read, Write, Edit, MultiEdit, NotebookEdit, Bash
+hooks/hooks.json                  registers the guard for Read, Grep, Write, Edit, MultiEdit, NotebookEdit, Bash
 hooks/guard.py                    the guard: Python standard library only, no installs
 tests/test_guard.py               pytest: secrets, safe code, .env reads, real git commits
 ```

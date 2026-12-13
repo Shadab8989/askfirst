@@ -46,7 +46,8 @@ PLACEHOLDER_WORDS = (
 )
 ENV_SAFE_SUFFIXES = (".example", ".sample", ".template", ".dist", ".defaults")
 SECRET_FILE_NAMES = {"id_rsa", "id_ed25519", "id_ecdsa", "credentials.json", "service-account.json"}
-READ_COMMANDS = r"(?:cat|type|more|less|head|tail|bat|nl|strings|get-content|gc|od|xxd)"
+READ_COMMANDS = (r"(?:cat|type|more|less|head|tail|bat|nl|strings|get-content|gc|od|xxd|"
+                 r"grep|egrep|fgrep|rg|ag|awk|findstr|select-string|sls|cut|sort|diff)")
 
 
 def is_placeholder(value):
@@ -126,15 +127,39 @@ def git(args, cwd):
     return out.stdout if out.returncode == 0 else ""
 
 
-def check_commit(cwd):
+def read_text(path):
+    try:
+        if os.path.getsize(path) < 1_000_000:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                return f.read()
+    except OSError:
+        pass
+    return ""
+
+
+def check_commit(cwd, cmd=""):
     staged = git(["diff", "--cached", "--name-only"], cwd).splitlines()
-    bad = [f for f in staged if is_secret_file(f)]
+    diff = git(["diff", "--cached", "-U0", "--no-color"], cwd)
+    untracked = []
+    # "git add . && git commit" runs as one command: this hook sees it before the add,
+    # so also check what the add (or commit -a) is about to pick up.
+    if re.search(r"\bgit\s+add\b", cmd) or re.search(r"\bcommit\b[^|;&\n]*\s(-[b-zA-Z]*a[a-zA-Z]*|--all)\b", cmd):
+        untracked = git(["ls-files", "-o", "--exclude-standard"], cwd).splitlines()
+        staged += git(["diff", "--name-only"], cwd).splitlines() + untracked
+        diff += "\n" + git(["diff", "-U0", "--no-color"], cwd)
+    bad = sorted({f for f in staged if is_secret_file(f)})
     if bad:
         return deny(
-            "This commit includes a secrets file: " + ", ".join(bad) + ". "
-            "Unstage it (git restore --staged <file>), add it to .gitignore, and commit again."
+            "This commit would include a secrets file: " + ", ".join(bad) + ". "
+            "Add it to .gitignore (and unstage it with git restore --staged <file> if needed), "
+            "then commit again."
         )
-    diff = git(["diff", "--cached", "-U0", "--no-color"], cwd)
+    # ponytail: first 200 untracked files only, keeps the hook under its timeout
+    for f in untracked[:200]:
+        hit = find_secret(read_text(os.path.join(cwd or "", f)), f)
+        if hit:
+            return deny("The new file %s contains a secret (%s: %s). Do not commit it. %s"
+                        % (f, hit[0], hit[1], SECRET_ADVICE))
     current = ""
     for line in diff.splitlines():
         if line.startswith("+++ "):
@@ -154,10 +179,12 @@ def check(payload):
     inp = payload.get("tool_input") or {}
     path = inp.get("file_path") or inp.get("notebook_path") or ""
 
-    if tool == "Read" and is_env_file(path):
+    if tool == "Grep":
+        path = inp.get("path") or ""
+    if tool in ("Read", "Grep") and is_secret_file(path):
         return deny(
-            "Reading %s would send the secrets inside it to the model. Do not read .env files. "
-            "Ask the person which variable names exist, or read .env.example instead." % path
+            "Reading %s would send the secrets inside it to the model. Do not read .env files "
+            "or keys. Ask the person which variable names exist, or read .env.example instead." % path
         )
 
     if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
@@ -174,20 +201,21 @@ def check(payload):
         if re.search(r"\b" + READ_COMMANDS + r"\b[^|;&\n]*\.env\b(?!\.(?:example|sample|template))", cmd, re.I):
             return deny("This command prints a .env file, which sends its secrets to the model. "
                         "Check that a variable exists without printing its value, or ask the person.")
-        if re.search(r"\bgit\s+add\b[^|;&\n]*(?:^|\s)\S*\.env(?:\.\w+)?(?:\s|$)", cmd) and \
-                not re.search(r"\.env\.(?:example|sample|template)", cmd):
-            return deny("Do not add .env files to git. Add .env to .gitignore and commit .env.example instead.")
+        for m in re.finditer(r"\bgit\s+add\b([^|;&\n]*)", cmd):
+            if any(is_secret_file(t.strip("'\"")) for t in m.group(1).split()):
+                return deny("Do not add .env files or keys to git. Add .env to .gitignore and "
+                            "commit .env.example instead.")
         hit = find_secret(cmd)
         if hit:
             return deny("This command contains a secret (%s: %s). %s" % (hit[0], hit[1], SECRET_ADVICE))
         if re.search(r"\bgit\b[^|;&\n]*\bcommit\b", cmd):
-            return check_commit(payload.get("cwd"))
+            return check_commit(payload.get("cwd"), cmd)
     return None
 
 
 def main():
     try:
-        raw = sys.stdin.read()
+        raw = sys.stdin.buffer.read().decode("utf-8", "replace")
         if not raw.strip():
             return
         result = check(json.loads(raw))

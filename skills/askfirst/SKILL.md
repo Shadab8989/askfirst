@@ -1,6 +1,6 @@
 ---
 name: askfirst
-description: Use when someone asks to build a new app, website, bot, tool, script or feature from scratch, especially someone who is not a developer ("build me an app", "make a website that...", "I have an idea for..."). Asks plain-English questions first, writes a one-page plan, builds the simplest safe version, and ends with an honest report of what was and was not checked. Also use when the person types /askfirst.
+description: Use when someone asks to build a new app, website, bot, tool, script or feature from scratch, especially someone who is not a developer ("build me an app", "make a website that...", "I have an idea for..."). Asks plain-English questions first, writes a one-page plan, builds the simplest safe version, and ends with an honest report of what was and was not checked. Also use when the person types /askfirst:askfirst.
 ---
 
 # askfirst: ask first, then build safe
