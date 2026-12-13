@@ -47,6 +47,8 @@ Why this matters: AI-assisted commits leak secrets at about twice the rate of hu
 
 - The guard uses patterns. It catches common key formats, not every possible secret. It is a seatbelt, not a full security review.
 - If the guard itself crashes, it lets the action through and prints a warning, so a bug never locks you out of your project.
+- To stay fast, the commit check reads new files under 200 KB for at most 5 seconds, and skips the content of `node_modules`, `vendor`, `dist` and `build` (their file names are still checked). A normal check takes well under a second.
+- It only ever blocks. It never approves an action for you, never sends anything over the network, and never changes your files or git.
 - The hook command uses `||` to try `python3`, then `python`. Windows users need Git Bash (it comes with Git for Windows), which is what Claude Code normally uses for hooks.
 - The questions, plan and Plain English style are instructions to Claude. Claude follows them well, but they are not enforced the way the guard is.
 

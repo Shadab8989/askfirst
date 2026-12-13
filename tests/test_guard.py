@@ -194,6 +194,14 @@ def test_commit_all_with_key_in_tracked_file_blocked(repo):
     assert denied(add_and_commit(repo, 'git commit -am "wip"'))
 
 
+def test_dependency_folders_named_but_not_read(repo):
+    (repo / "node_modules" / "pkg").mkdir(parents=True)
+    (repo / "node_modules" / "pkg" / "index.js").write_text("KEY = '%s'\n" % STRIPE)
+    assert add_and_commit(repo) is None
+    (repo / "node_modules" / "pkg" / ".env").write_text("X=1\n")
+    assert denied(add_and_commit(repo))
+
+
 def test_add_all_and_commit_allowed_when_env_is_ignored(repo):
     (repo / ".gitignore").write_text(".env\n")
     (repo / ".env").write_text("X=%s\n" % STRIPE)

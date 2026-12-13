@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 ALLOW_MARK = "askfirst:allow"
 
@@ -40,12 +41,17 @@ GENERIC = re.compile(
     ["']?\s*[:=]\s*["']([^"'\s]{8,})["']
     """
 )
+# Every pattern above needs one of these strings (lowercased). Plain substring checks are
+# fast, so lines without any of them skip the slower regex checks.
+QUICK = ("sk-", "sk_", "rk_", "akia", "asia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+         "github_pat_", "xox", "aiza", "private key", "://", "key", "secret", "token", "passw", "pwd")
 PLACEHOLDER_WORDS = (
     "your", "example", "placeholder", "changeme", "change_me", "dummy", "fake", "sample",
     "redacted", "xxxx", "****", "<", "${", "{{", "process.env", "os.environ", "getenv", "env(",
 )
 ENV_SAFE_SUFFIXES = (".example", ".sample", ".template", ".dist", ".defaults")
 SECRET_FILE_NAMES = {"id_rsa", "id_ed25519", "id_ecdsa", "credentials.json", "service-account.json"}
+VENDOR_DIRS = {"node_modules", "vendor", ".venv", "venv", "dist", "build", ".next", "target"}
 READ_COMMANDS = (r"(?:cat|type|more|less|head|tail|bat|nl|strings|get-content|gc|od|xxd|"
                  r"grep|egrep|fgrep|rg|ag|awk|findstr|select-string|sls|cut|sort|diff)")
 
@@ -84,8 +90,12 @@ def redact(value):
 
 def find_secret(text, path=""):
     """Return (kind, redacted_value) for the first real-looking secret, or None."""
+    low = text.lower()
+    if not any(w in low for w in QUICK):
+        return None
     for line in text.splitlines():
-        if ALLOW_MARK in line:
+        low = line.lower()
+        if ALLOW_MARK in line or not any(w in low for w in QUICK):
             continue
         for kind, pattern in PROVIDER_PATTERNS:
             m = re.search(pattern, line)
@@ -122,14 +132,19 @@ SECRET_ADVICE = (
 
 
 def git(args, cwd):
-    out = subprocess.run(["git"] + args, cwd=cwd or None, capture_output=True, text=True,
-                         encoding="utf-8", errors="replace", timeout=10)
+    # GIT_OPTIONAL_LOCKS=0: never take the index lock, so this never blocks the person's own git.
+    try:
+        out = subprocess.run(["git"] + args, cwd=cwd or None, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=5,
+                             env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+    except (OSError, subprocess.TimeoutExpired):  # no git, or a huge repo: skip this check
+        return ""
     return out.stdout if out.returncode == 0 else ""
 
 
 def read_text(path):
     try:
-        if os.path.getsize(path) < 1_000_000:
+        if os.path.getsize(path) < 200_000:  # secrets live in small files; big ones are data
             with open(path, encoding="utf-8", errors="ignore") as f:
                 return f.read()
     except OSError:
@@ -138,15 +153,17 @@ def read_text(path):
 
 
 def check_commit(cwd, cmd=""):
+    # Claude Code stops a hook after 15s. Stop scanning after 5s, well before that.
+    deadline = time.monotonic() + 5
     staged = git(["diff", "--cached", "--name-only"], cwd).splitlines()
-    diff = git(["diff", "--cached", "-U0", "--no-color"], cwd)
+    diff = git(["diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--no-textconv"], cwd)
     untracked = []
     # "git add . && git commit" runs as one command: this hook sees it before the add,
     # so also check what the add (or commit -a) is about to pick up.
     if re.search(r"\bgit\s+add\b", cmd) or re.search(r"\bcommit\b[^|;&\n]*\s(-[b-zA-Z]*a[a-zA-Z]*|--all)\b", cmd):
         untracked = git(["ls-files", "-o", "--exclude-standard"], cwd).splitlines()
         staged += git(["diff", "--name-only"], cwd).splitlines() + untracked
-        diff += "\n" + git(["diff", "-U0", "--no-color"], cwd)
+        diff += "\n" + git(["diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv"], cwd)
     bad = sorted({f for f in staged if is_secret_file(f)})
     if bad:
         return deny(
@@ -154,14 +171,10 @@ def check_commit(cwd, cmd=""):
             "Add it to .gitignore (and unstage it with git restore --staged <file> if needed), "
             "then commit again."
         )
-    # ponytail: first 200 untracked files only, keeps the hook under its timeout
-    for f in untracked[:200]:
-        hit = find_secret(read_text(os.path.join(cwd or "", f)), f)
-        if hit:
-            return deny("The new file %s contains a secret (%s: %s). Do not commit it. %s"
-                        % (f, hit[0], hit[1], SECRET_ADVICE))
     current = ""
     for line in diff.splitlines():
+        if time.monotonic() > deadline:
+            break
         if line.startswith("+++ "):
             current = line[6:] if line.startswith("+++ b/") else ""
         elif line.startswith("+") and not line.startswith("+++"):
@@ -171,6 +184,17 @@ def check_commit(cwd, cmd=""):
                     "The staged changes in %s contain a secret (%s: %s). Do not commit it. %s"
                     % (current or "a file", hit[0], hit[1], SECRET_ADVICE)
                 )
+    # ponytail: the person's own small new files, within the time budget. Dependency and
+    # build folders are third-party code: their names are checked above, not their content.
+    for f in untracked:
+        if VENDOR_DIRS & set(f.split("/")):
+            continue
+        if time.monotonic() > deadline:
+            break
+        hit = find_secret(read_text(os.path.join(cwd or "", f)), f)
+        if hit:
+            return deny("The new file %s contains a secret (%s: %s). Do not commit it. %s"
+                        % (f, hit[0], hit[1], SECRET_ADVICE))
     return None
 
 
