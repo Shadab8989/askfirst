@@ -33,7 +33,8 @@ A `PreToolUse` hook (`hooks/guard.py`) checks every file write, file read and sh
 | Claude tries to... | What happens |
 |---|---|
 | Write an API key, token, private key, or password into code | Blocked. Claude is told to use `.env` and an environment variable instead. |
-| Read your `.env` file (or a private key), or print it with `cat`, `grep` and similar | Blocked, because that would send your secrets to the model. |
+| Read your `.env` file (or a private key): the Read tool, `cat`, `grep`, PowerShell `Get-Content`, a `python -c` one-liner, copying it, or uploading it with `curl` | Blocked, because that would send your secrets to the model. |
+| Print secret environment variables: `printenv`, `env`, `echo $OPENAI_API_KEY` | Blocked. Using them (`curl -H "Bearer $OPENAI_API_KEY"`) is fine. |
 | `git add .env` (alone or with other files) | Blocked. |
 | `git commit` with a `.env` file or a key in it, including `git add . && git commit` and `git commit -a` | Blocked, with the file name. |
 
@@ -46,6 +47,7 @@ Why this matters: AI-assisted commits leak secrets at about twice the rate of hu
 ## Honest limits
 
 - The guard uses patterns. It catches common key formats, not every possible secret. It is a seatbelt, not a full security review.
+- It checks each action on its own, so a determined trick can still get past it, for example a script saved to a file first and run later. Searching a whole folder can also show a `.env` that is not in `.gitignore`, which is why askfirst creates `.gitignore` before anything else.
 - If the guard itself crashes, it lets the action through and prints a warning, so a bug never locks you out of your project.
 - To stay fast, the commit check reads new files under 200 KB for at most 5 seconds, and skips the content of `node_modules`, `vendor`, `dist` and `build` (their file names are still checked). A normal check takes well under a second.
 - It only ever blocks. It never approves an action for you, never sends anything over the network, and never changes your files or git.
@@ -59,7 +61,7 @@ Why this matters: AI-assisted commits leak secrets at about twice the rate of hu
 .claude-plugin/marketplace.json   lets you install straight from this repo
 skills/askfirst/SKILL.md          the questions, plan, build rules, final report
 output-styles/plain.md            optional short, simple-words answer style
-hooks/hooks.json                  registers the guard for Read, Grep, Write, Edit, MultiEdit, NotebookEdit, Bash
+hooks/hooks.json                  registers the guard for Read, Grep, Write, Edit, MultiEdit, NotebookEdit, Bash, PowerShell
 hooks/guard.py                    the guard: Python standard library only, no installs
 tests/test_guard.py               pytest: secrets, safe code, .env reads, real git commits
 ```

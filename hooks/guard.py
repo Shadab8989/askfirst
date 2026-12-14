@@ -12,6 +12,7 @@ session (it fails open and says so on stderr).
 
 False positive? Put `askfirst:allow` on the same line and it is skipped.
 """
+import fnmatch
 import json
 import os
 import re
@@ -54,6 +55,38 @@ SECRET_FILE_NAMES = {"id_rsa", "id_ed25519", "id_ecdsa", "credentials.json", "se
 VENDOR_DIRS = {"node_modules", "vendor", ".venv", "venv", "dist", "build", ".next", "target"}
 READ_COMMANDS = (r"(?:cat|type|more|less|head|tail|bat|nl|strings|get-content|gc|od|xxd|"
                  r"grep|egrep|fgrep|rg|ag|awk|findstr|select-string|sls|cut|sort|diff)")
+
+
+ENV_NAMES = (".env", ".env.local", ".env.production", ".env.development")
+ENV_MENTION = re.compile(r"\.env\b(?!\.(?:example|sample|template))|\bid_(?:rsa|ed25519|ecdsa)\b|\.pem\b")
+# Inline code (python -c, node -e...) can open any file, so a mention of .env there is a read.
+RUNS_CODE = re.compile(r"(?i)\b(?:python3?|py|node|deno|bun|ruby|perl|php|pwsh|powershell)\b"
+                       r"[^|;&\n]*\s-(?:c|e|r|p|command)\b")
+COPIES = re.compile(r"(?i)\b(?:cp|copy|mv|move|scp|rsync|copy-item|move-item|cpi)\b([^|;&\n]*)")
+SECRET_VAR = r"\$\{?(?:env:)?[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PWD|CREDENTIALS?)\b"
+PRINTS_ENV = re.compile(
+    r"(?:^|[;&|(]\s*)(?i:printenv|env|set|export\s+-p|(?:get-childitem|gci|dir|ls)\s+env:)\s*(?:$|[;&|)])"
+    r"|(?i:\bprintenv)\s+[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PWD|CREDENTIALS?)\b"
+    r"|(?i:\b(?:echo|printf|print|write-output|write-host)\b)[^|;&\n]*" + SECRET_VAR)
+
+
+def leaks_secret_file(cmd):
+    """True when a shell command would print, copy or upload a .env file or a private key."""
+    if re.search(r"(?i)\b" + READ_COMMANDS + r"\b[^|;&\n]*\.env\b(?!\.(?:example|sample|template))", cmd):
+        return True
+    for m in re.finditer(r"(?i)\b" + READ_COMMANDS + r"\b([^|;&\n]*)", cmd):
+        for arg in m.group(1).split():
+            name = arg.strip("'\"").replace("\\", "/").rsplit("/", 1)[-1]
+            if any(c in name for c in "*?[") and (name.startswith(".") or "env" in name.lower()) \
+                    and any(fnmatch.fnmatch(n, name) for n in ENV_NAMES):
+                return True  # a wildcard such as .e* that matches .env
+    if RUNS_CODE.search(cmd) and ENV_MENTION.search(cmd):
+        return True
+    for m in COPIES.finditer(cmd):
+        args = [a.strip("'\"") for a in m.group(1).split() if not a.startswith("-")]
+        if args and is_secret_file(args[0]):
+            return True
+    return bool(re.search(r"@[\"']?[^\s\"']*\.env\b(?!\.(?:example|sample|template))", cmd))
 
 
 def is_placeholder(value):
@@ -134,7 +167,8 @@ SECRET_ADVICE = (
 def git(args, cwd):
     # GIT_OPTIONAL_LOCKS=0: never take the index lock, so this never blocks the person's own git.
     try:
-        out = subprocess.run(["git"] + args, cwd=cwd or None, capture_output=True, text=True,
+        # core.fsmonitor=false: never run a command that a repo's own git config names.
+        out = subprocess.run(["git", "-c", "core.fsmonitor=false"] + args, cwd=cwd or None, capture_output=True, text=True,
                              encoding="utf-8", errors="replace", timeout=5,
                              env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
     except (OSError, subprocess.TimeoutExpired):  # no git, or a huge repo: skip this check
@@ -220,11 +254,22 @@ def check(payload):
         if hit:
             return deny("This change puts a secret into %s (%s: %s). %s" % (path or "a file", hit[0], hit[1], SECRET_ADVICE))
 
-    if tool == "Bash":
+    glob = (inp.get("glob") or "").replace("\\", "/").rsplit("/", 1)[-1]
+    if tool == "Grep" and (glob.startswith(".") or "env" in glob.lower()) \
+            and any(fnmatch.fnmatch(n, glob) for n in ENV_NAMES):
+        return deny("Searching .env files would send the secrets inside them to the model. "
+                    "Ask the person which variable names exist, or read .env.example instead.")
+
+    if tool in ("Bash", "PowerShell"):
         cmd = inp.get("command", "")
-        if re.search(r"\b" + READ_COMMANDS + r"\b[^|;&\n]*\.env\b(?!\.(?:example|sample|template))", cmd, re.I):
-            return deny("This command prints a .env file, which sends its secrets to the model. "
-                        "Check that a variable exists without printing its value, or ask the person.")
+        if leaks_secret_file(cmd):
+            return deny("This command prints or copies a .env file or key, which sends its secrets "
+                        "to the model. Check that a variable exists without printing its value, "
+                        "or ask the person.")
+        if PRINTS_ENV.search(cmd):
+            return deny("This command prints secret environment variables, which sends them to the "
+                        "model. Check that a variable is set without printing its value, for "
+                        "example: test -n \"$NAME\" && echo set.")
         for m in re.finditer(r"\bgit\s+add\b([^|;&\n]*)", cmd):
             if any(is_secret_file(t.strip("'\"")) for t in m.group(1).split()):
                 return deny("Do not add .env files or keys to git. Add .env to .gitignore and "
