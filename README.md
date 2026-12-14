@@ -20,6 +20,13 @@ In Claude Code:
 /plugin install askfirst@askfirst
 ```
 
+Or from a terminal:
+
+```
+claude plugin marketplace add Shadab8989/askfirst
+claude plugin install askfirst@askfirst
+```
+
 Restart Claude Code. Then start any new project ("build me a booking site for my salon"), or type `/askfirst:askfirst`.
 
 **Plain English answers (optional):** run `/output-style askfirst:plain`. Claude then answers first, keeps it short, uses everyday words and explains any tech word in brackets. In the desktop app, set `"outputStyle": "askfirst:plain"` in `.claude/settings.local.json`. Switch back any time with `/output-style default`.
@@ -73,7 +80,7 @@ pip install pytest
 pytest -q
 ```
 
-CI runs them on Linux, macOS and Windows.
+CI runs them on Linux and Windows, Python 3.9 to 3.14.
 
 ## Contributing
 
